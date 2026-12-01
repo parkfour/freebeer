@@ -1,0 +1,180 @@
+# Production stack for bare-metal local deployment (Mac Mini / Intel NUC /
+# Raspberry Pi 4/5). Every service restarts automatically on failure or
+# power interruption (restart: always). No service depends on internet
+# access at runtime — all images are pulled/built once during install.
+#
+# Usage:
+#   cp .env.prod.example .env.prod   # then edit it
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+#
+# `name:` is set explicitly so this never shares a Compose *project* with
+# the dev docker-compose.yml (which has its own services also named
+# "postgres") — without it, both files default to the same project name
+# (the directory name) when run from the same checkout, and Compose will
+# try to reconcile/recreate the dev "postgres" service using this file's
+# definition, silently detaching it from its own data volume.
+name: taproom-prod
+
+# Container names are fixed (not Compose's project-scoped defaults) so a
+# real install has stable names for docker logs/exec. They are literal, so
+# two stacks on one Docker host must not share them: CI sets
+# CONTAINER_PREFIX=freebeer-ci and the demo overlays name theirs
+# freebeer-demo-*; a real install keeps the taproom-* default.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ${CONTAINER_PREFIX:-taproom}-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-freebeer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-freebeer}
+      POSTGRES_DB: ${POSTGRES_DB:-freebeer}
+    volumes:
+      - taproom_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-freebeer} -d ${POSTGRES_DB:-freebeer}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - taproom
+
+  mqtt-broker:
+    # Built from mosquitto/Dockerfile, which bakes in mosquitto.conf,
+    # rather than bind-mounted from the host at `up` time — see that
+    # Dockerfile's comment for why (Docker-outside-of-Docker CI runners
+    # can't resolve a relative host bind-mount path here).
+    build:
+      context: ./mosquitto
+    container_name: ${CONTAINER_PREFIX:-taproom}-mqtt
+    restart: always
+    ports:
+      # Published on the LAN so ESP32 scale hardware (outside Docker) can
+      # publish directly to taproom.local:1883. MQTT_HOST_PORT overrides the
+      # host side only for a host that already has a broker on 1883 (CI on
+      # the demo host); real installs leave it unset.
+      - "${MQTT_HOST_PORT:-1883}:1883"
+    volumes:
+      - taproom_mqtt_data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/uptime' -C 1 -W 3 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - taproom
+
+  pos-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      # Computed fresh by install.sh (git describe/git rev-parse) before
+      # `docker compose ... up -d --build` runs; ${...:-...} fallbacks
+      # only matter for a manual `docker compose build` with neither
+      # exported. See backend/Dockerfile and routes/version.ts.
+      args:
+        GIT_VERSION: ${GIT_VERSION:-dev}
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+    container_name: ${CONTAINER_PREFIX:-taproom}-backend
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mqtt-broker:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-freebeer}:${POSTGRES_PASSWORD:-freebeer}@postgres:5432/${POSTGRES_DB:-freebeer}?schema=public
+      PORT: 4000
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-MOCK}
+      PAYMENT_PROVIDER_CONFIG: ${PAYMENT_PROVIDER_CONFIG:-}
+      GUEST_PAYMENT_PROVIDER: ${GUEST_PAYMENT_PROVIDER:-}
+      GUEST_PAYMENT_PROVIDER_CONFIG: ${GUEST_PAYMENT_PROVIDER_CONFIG:-}
+      # The venue's time zone (IANA name, e.g. America/New_York). Business
+      # dates in Owner Reports, happy-hour pricing rules, and kitchen ticket
+      # times all use the server's local time, which inside a container is
+      # UTC unless set here. install.sh fills this in from the host.
+      TZ: ${VENUE_TIMEZONE:-UTC}
+      PRINTER_IP: ${PRINTER_IP:-127.0.0.1}
+      BREWERY_NAME: ${BREWERY_NAME:-Freebeer Taproom}
+      BREWERY_ADDRESS: ${BREWERY_ADDRESS:-}
+      MQTT_ENABLED: "true"
+      MQTT_BROKER_URL: mqtt://mqtt-broker:1883
+      # Defense-in-depth for /api/admin/* — the primary control is
+      # pos-frontend's nginx allow/deny block below, set from the SAME
+      # STAFF_VLAN_CIDR value so the two never drift apart.
+      ADMIN_ALLOWED_CIDRS: ${STAFF_VLAN_CIDR:-192.168.1.0/24}
+      # Hourly local backups (backend/src/backup/) — BACKUP_ENCRYPTION_KEY
+      # (generate with `openssl rand -base64 32`) is required before USB
+      # sync does anything at all; without it, USB sync stays off rather
+      # than ever writing an unencrypted backup to removable media.
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-true}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      USB_MOUNT_ROOTS: ${USB_MOUNT_ROOTS:-/media,/mnt}
+      # Staff privilege system bootstrap (backend/src/staff/index.ts) —
+      # unset by default; blank values here are treated the same as unset
+      # (a plain "no owner account yet" warning at startup, not an error).
+      OWNER_USERNAME: ${OWNER_USERNAME:-}
+      OWNER_PASSWORD: ${OWNER_PASSWORD:-}
+    volumes:
+      # Local backups persist across container rebuilds/restarts —
+      # separate from taproom_pg_data specifically so a bad deploy or
+      # accidental data corruption is recoverable from a point-in-time
+      # dump, not just protected against a clean container restart.
+      - taproom_backups:/var/backups/pos
+      # The HOST's actual USB automount directories, bind-mounted (not a
+      # Docker-managed volume) so the backend can see a real physical
+      # drive the moment the host OS mounts it. Verify these match your
+      # distro's automount tool (udisks2 and similar commonly mount under
+      # /media/<user>/<label>) — if your host mounts USB drives somewhere
+      # else, add that path here and to USB_MOUNT_ROOTS above.
+      # rslave: without it (Docker's default is rprivate), a drive the host
+      # mounts after this container starts never appears inside it at all.
+      - /media:/media:rslave
+      - /mnt:/mnt:rslave
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "require('http').get('http://localhost:4000/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - taproom
+
+  pos-frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: ${CONTAINER_PREFIX:-taproom}-frontend
+    restart: always
+    depends_on:
+      pos-backend:
+        condition: service_healthy
+    environment:
+      # The Staff VLAN's actual subnet — nginx refuses any /api/admin/*
+      # request from outside it before proxying to pos-backend at all.
+      # CHANGE THIS in .env.prod: the placeholder default only excludes
+      # the public internet, not a Guest VLAN that also happens to use a
+      # private range (most do) — see frontend/nginx.conf.template.
+      STAFF_VLAN_CIDR: ${STAFF_VLAN_CIDR:-192.168.1.0/24}
+    ports:
+      # The one port brewery devices actually hit: http://taproom.local
+      # Overridable (FRONTEND_HTTP_PORT) only so a CI runner whose host
+      # already has something else bound to :80 can still bring the stack
+      # up — a real deploy should leave this at the default.
+      - "${FRONTEND_HTTP_PORT:-80}:80"
+    networks:
+      - taproom
+
+volumes:
+  taproom_pg_data:
+  taproom_mqtt_data:
+  taproom_backups:
+
+networks:
+  taproom:
+    driver: bridge

@@ -1,0 +1,1035 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ItemCategory {
+  DRAFT
+  CAN_BOTTLE
+  MERCH
+  FOOD
+}
+
+enum PricingRuleScopeType {
+  CATEGORY
+  TAP
+  ITEM
+  VARIANT
+}
+
+enum PricingRuleScheduleType {
+  RECURRING
+  DATE_RANGE
+  MANUAL
+}
+
+enum PricingRuleDiscountType {
+  PERCENT_OFF
+  AMOUNT_OFF
+  FLAT_PRICE
+}
+
+enum TabStatus {
+  OPEN
+  CLOSED
+  PAID
+  // A dual-receipt (non-touch card checkout) tab whose blank-tip
+  // receipts have printed and preauth is placed, but the written-in tip
+  // hasn't been settled yet (see cashDrawerSessionService.closeSession's
+  // batch-settlement gate). Not "OPEN" — the table/seat frees
+  // immediately (see Tab.tableNumber's occupancy comment) — but not yet
+  // "PAID" either.
+  AWAITING_TIP
+}
+
+enum PrintJobStatus {
+  PENDING
+  PRINTED
+  FAILED
+}
+
+enum GuestOrderRequestStatus {
+  PENDING
+  FULFILLED
+  REJECTED
+}
+
+// A payment transaction's lifecycle. Legal transitions are enforced by
+// PaymentStateMachine (backend/src/payments/PaymentStateMachine.ts), not
+// by the database — this enum just names the states.
+enum PaymentTransactionState {
+  PENDING
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+}
+
+/**
+ * Venue-wide UI configuration — a singleton row (fixed id "global", see
+ * systemSettingsService.ts) rather than per-user/per-browser preferences:
+ * every terminal, handheld, and guest QR view reads the same row, so a
+ * manager's change is instantly the whole venue's visual standard, not
+ * just their own device's. themePreset/layoutPreset are plain strings
+ * (app-level validated against a fixed allow-list in the service) rather
+ * than Prisma enums deliberately — a new UI preset is a frontend/service
+ * change, not a schema migration.
+ */
+model SystemSettings {
+  id           String   @id @default("global")
+  themePreset  String   @default("toast-dark") @map("theme_preset")
+  layoutPreset String   @default("toast") @map("layout_preset")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("system_settings")
+}
+
+/**
+ * What the owner sets in Manager Settings -> Checkout & Payments: the
+ * brewery's name and address (printed on receipts) and the receipt
+ * printer's address. Singleton ("global"). A null field falls back to the
+ * matching .env.prod value (BREWERY_NAME, BREWERY_ADDRESS, PRINTER_IP),
+ * so installs configured before this existed keep working unchanged.
+ */
+model VenueSettings {
+  id                String   @id @default("global")
+  breweryName       String?  @map("brewery_name")
+  breweryAddress    String?  @map("brewery_address")
+  printerIp         String?  @map("printer_ip")
+  scaleWifiSsid     String?  @map("scale_wifi_ssid")
+  scaleWifiPassword String?  @map("scale_wifi_password")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("venue_settings")
+}
+
+/**
+ * The card processor, as set in Manager Settings -> Payments
+ * (services/paymentSettingsService.ts). Singleton ("global"). Once this
+ * row exists it replaces PAYMENT_PROVIDER / PAYMENT_PROVIDER_CONFIG /
+ * GUEST_PAYMENT_PROVIDER(_CONFIG) from .env.prod; until then those apply.
+ *
+ * Secrets sit here in plain text, like they did in .env.prod: the
+ * database is only reachable on the taproom server itself. They are never
+ * sent back to a browser; the API returns only whether each is set and
+ * its last four characters.
+ */
+model PaymentSettings {
+  id                   String   @id @default("global")
+  // MOCK (practice mode), STRIPE_TERMINAL or SQUARE_TERMINAL.
+  provider             String   @default("MOCK")
+  stripeSecretKey      String?  @map("stripe_secret_key")
+  stripePublishableKey String?  @map("stripe_publishable_key")
+  stripeReaderId       String?  @map("stripe_reader_id")
+  squareAccessToken    String?  @map("square_access_token")
+  // "production" or "sandbox".
+  squareEnvironment    String   @default("production") @map("square_environment")
+  squareLocationId     String?  @map("square_location_id")
+  squareDeviceId       String?  @map("square_device_id")
+  // Guests paying from their phone: STRIPE (needs the publishable key and
+  // HTTPS) or MOCK (the practice wallet).
+  guestProvider        String   @default("MOCK") @map("guest_provider")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  @@map("payment_settings")
+}
+
+/**
+ * Venue-wide operating-mode toggles — same singleton shape as
+ * SystemSettings. Lets a small venue turn off whole subsystems it
+ * doesn't run (table service, at-table/guest QR ordering, kitchen
+ * routing) independently, so it can operate as just bartender stations
+ * — customers walk up, staff open a tab, take payment — while the
+ * public taplist (/menu) keeps working regardless (that route reads
+ * catalog data directly, not gated by any of these). Every flag
+ * defaults true: existing behavior for every venue already running
+ * these features doesn't change until someone explicitly opts out.
+ * kitchenTicketMode/kitchenPrinterIp live here rather than in a
+ * separate kitchen config table because they're the same "how does this
+ * venue want to run today" admin surface as the three booleans, not
+ * hardware pairing info the way CashDrawerConfig's pulse settings are.
+ */
+model VenueFeatureFlags {
+  id                     String  @id @default("global")
+  tableServiceEnabled    Boolean @default(true) @map("table_service_enabled")
+  // Tabs opened from bar seats/tables on the floor map, or "just tabs"
+  // (a New Tab button, no floor plan). Off for a fresh install so it can
+  // ring up straight away; the migration turned it on for installs that
+  // already existed, which all had the floor map.
+  floorPlanEnabled       Boolean @default(false) @map("floor_plan_enabled")
+  atTableOrderingEnabled Boolean @default(true) @map("at_table_ordering_enabled")
+  kitchenEnabled         Boolean @default(true) @map("kitchen_enabled")
+  kitchenTicketMode      String  @default("TABLET") @map("kitchen_ticket_mode")
+  // Deliberately NOT defaulted from PRINTER_IP the way
+  // CashDrawerConfig.printerIp defaults from it — a kitchen ticket
+  // printer is almost always a different physical printer than the
+  // register's receipt printer, so silently reusing the same IP would
+  // be wrong more often than right. Null until an operator sets it.
+  kitchenPrinterIp       String? @map("kitchen_printer_ip")
+  // Every pour size except the full pour is independently disableable
+  // venue-wide — full pour has no flag, in code as well as in the UI,
+  // per explicit product decision (see pourSizeService.ts).
+  flightsEnabled         Boolean @default(true) @map("flights_enabled")
+  crowlersEnabled        Boolean @default(true) @map("crowlers_enabled")
+  growlersEnabled        Boolean @default(true) @map("growlers_enabled")
+  halfPoursEnabled       Boolean @default(true) @map("half_pours_enabled")
+  quarterPoursEnabled    Boolean @default(true) @map("quarter_pours_enabled")
+
+  // How a new tab gets opened, venue-wide. One of NAME_ONLY (staff
+  // types a name/description, no card involved — today's only real
+  // behavior), CARD_FOR_ID ($0 preauth at open time purely to obtain
+  // cardLastFour as an identifying reference, never captured/reused),
+  // or CARD_PREAUTH (a real hold for tabOpenPreauthAmount, captured at
+  // checkout). A single enum, not independent toggles — these are
+  // mutually exclusive operating modes, same reasoning as
+  // kitchenTicketMode above.
+  tabOpenPolicy        String  @default("NAME_ONLY") @map("tab_open_policy")
+  // Only meaningful when tabOpenPolicy is CARD_PREAUTH.
+  tabOpenPreauthAmount Decimal @default(50.00) @map("tab_open_preauth_amount") @db.Decimal(10, 2)
+
+  // Customer-facing touch checkout kiosk (tip tiers + on-screen
+  // signature) — see ARCHITECTURE.md. Card tender only; a venue can
+  // turn it off entirely even on a touch-capable terminal.
+  kioskCheckoutEnabled   Boolean @default(true) @map("kiosk_checkout_enabled")
+  // Percentages, not dollar amounts — same 18/20/25 defaults as the
+  // existing staff-side TIP_PERCENTS constant (ActiveBillSidebar.tsx/
+  // TableTabView.tsx), not new numbers invented for this.
+  tipTierLowPercent      Int     @default(18) @map("tip_tier_low_percent")
+  tipTierMediumPercent   Int     @default(20) @map("tip_tier_medium_percent")
+  tipTierHighPercent     Int     @default(25) @map("tip_tier_high_percent")
+  // How long a captured Signature row is kept before
+  // SignatureRetentionService purges it.
+  signatureRetentionDays Int     @default(90) @map("signature_retention_days")
+
+  // State-mandated bottle/can deposit — a flat per-container fee, not a
+  // percentage, so it's computed independently of computeTax/computeSubtotal
+  // (see lib/pricing.ts's computeDeposit). Applies only to CAN_BOTTLE-
+  // category items; growlers/crowlers are DRAFT-category tap pours in
+  // this schema, not CAN_BOTTLE, so they're excluded automatically with
+  // no separate flag needed. Defaults to OFF: shipping this must not
+  // silently start charging existing CAN_BOTTLE sales a deposit the
+  // moment it deploys — an owner in a state that requires it turns it on
+  // and sets their real rate. Never taxed (deliberately never folded
+  // into an OrderItem's price, so computeTax never sees it).
+  bottleDepositEnabled Boolean @default(false) @map("bottle_deposit_enabled")
+  bottleDepositAmount  Decimal @default(0.10) @map("bottle_deposit_amount") @db.Decimal(10, 2)
+
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("venue_feature_flags")
+}
+
+/**
+ * Venue-wide cash drawer hardware config — same singleton shape as
+ * SystemSettings (one row, fixed id "global"). The drawer itself has no
+ * network presence of its own: it's wired via RJ11/RJ12 through the
+ * receipt printer and kicked with an ESC/POS pulse over that printer's
+ * existing LAN connection (see printing/CashDrawerService.ts), so
+ * printerIp defaults to the same printer the receipt flow already talks
+ * to rather than being a second piece of network config to maintain.
+ */
+model CashDrawerConfig {
+  id         String   @id @default("global")
+  printerIp  String   @map("printer_ip")
+  pulsePin   Int      @default(0) @map("pulse_pin")
+  pulseOnMs  Int      @default(60) @map("pulse_on_ms")
+  pulseOffMs Int      @default(120) @map("pulse_off_ms")
+  /**
+   * Set when pulsePin/On/Off came from picking a catalog preset (see lib/cashDrawerModels.ts); null for a manually-entered config.
+   */
+  modelName  String?  @map("model_name")
+  configured Boolean  @default(false)
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@map("cash_drawer_config")
+}
+
+enum CashDrawerSessionStatus {
+  OPEN
+  CLOSED
+}
+
+/**
+ * One shared till for the whole venue (matches the single shared
+ * bartender station this app already assumes elsewhere) — at most one
+ * OPEN row at a time, enforced in cashDrawerSessionService.ts, not by a
+ * DB constraint (Postgres has no native "at most one row where x" check).
+ * staffName/closedByName are self-reported free text, not a StaffUser
+ * FK: opening/closing a till is routine work, and this project
+ * deliberately has no login for routine work (see PrivilegedActionLog's
+ * doc comment) — there is no authenticated identity available here to
+ * attach.
+ */
+model CashDrawerSession {
+  id             String                  @id @default(uuid())
+  staffName      String?                 @map("staff_name")
+  startingFloat  Decimal                 @map("starting_float") @db.Decimal(10, 2)
+  status         CashDrawerSessionStatus @default(OPEN)
+  openedAt       DateTime                @default(now()) @map("opened_at")
+  closedAt       DateTime?               @map("closed_at")
+  closedByName   String?                 @map("closed_by_name")
+  countedAmount  Decimal?                @map("counted_amount") @db.Decimal(10, 2)
+  // Snapshotted at close time from this session's events — not
+  // recomputed later, so a session's reconciliation stays fixed even if
+  // e.g. a linked PaymentTransaction is later refunded (that refund is
+  // its own new event, on whatever session is open at the time).
+  expectedAmount Decimal?                @map("expected_amount") @db.Decimal(10, 2)
+  overShort      Decimal?                @map("over_short") @db.Decimal(10, 2)
+
+  events CashDrawerEvent[]
+
+  @@map("cash_drawer_sessions")
+}
+
+enum CashDrawerEventType {
+  SALE
+  REFUND
+  DROP
+  PAID_IN
+  PAID_OUT
+  NO_SALE
+}
+
+/**
+ * One row per till movement. SALE/REFUND rows are appended automatically
+ * from the same call site that captures/refunds a CASH PaymentTransaction
+ * (see paymentTransactionService.ts::cashCheckoutTab) so a cash sale and
+ * its till ledger entry can never drift apart. NO_SALE/PAID_OUT are the
+ * two loss-prevention-sensitive event types — gated behind
+ * MANAGE_CASH_DRAWER (see requirePrivilege in routes/cashDrawer.ts) and
+ * carry a real staffUserId from that check; every other type is routine
+ * and only self-reports a staffName, same reasoning as
+ * CashDrawerSession.staffName above.
+ */
+model CashDrawerEvent {
+  id                   String              @id @default(uuid())
+  sessionId            String              @map("session_id")
+  type                 CashDrawerEventType
+  amount               Decimal             @db.Decimal(10, 2)
+  note                 String?
+  staffName            String?             @map("staff_name")
+  staffUserId          String?             @map("staff_user_id")
+  // Not @unique: a single transaction gets a SALE event at capture time
+  // and, later, its own separate REFUND event if it's refunded — both
+  // rows legitimately point at the same PaymentTransaction.
+  paymentTransactionId String?             @map("payment_transaction_id")
+  createdAt            DateTime            @default(now()) @map("created_at")
+
+  session            CashDrawerSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  staffUser          StaffUser?          @relation(fields: [staffUserId], references: [id], onDelete: SetNull)
+  paymentTransaction PaymentTransaction? @relation(fields: [paymentTransactionId], references: [id], onDelete: SetNull)
+
+  @@index([sessionId])
+  @@index([paymentTransactionId])
+  @@map("cash_drawer_events")
+}
+
+/**
+ * A keg scale (ESP32 + HX711), keyed by its MAC address. The board is the
+ * source of truth for its tap number and calibration (set over USB, kept
+ * in its flash) and reports them on every boot and heartbeat
+ * (POST /api/scales/announce); this row mirrors them for the Keg Scales
+ * screen. Readings go to the tap by number (Tap.tareWeightLbs turns gross
+ * weight into ounces), not through this row.
+ */
+model Scale {
+  id                String    @id @default(uuid())
+  tapNumber         Int?      @unique @map("tap_number")
+  macAddress        String    @unique @map("mac_address")
+  hardwareSpec      String?   @map("hardware_spec")
+  firmwareVersion   String    @default("1.0.0") @map("firmware_version")
+  ipAddress         String?   @map("ip_address")
+  bootReason        String?   @map("boot_reason")
+  rssi              Int?
+  lastSeenAt        DateTime? @map("last_seen_at")
+  lastWeightLbs     Float?    @map("last_weight_lbs")
+  // Reported by the board, which keeps its calibration in its own flash.
+  calibrationFactor Float     @default(2280.0) @map("calibration_factor")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  @@map("scales")
+}
+
+model Tap {
+  id            String   @id @default(uuid())
+  tapNumber     Int      @unique @map("tap_number")
+  beerName      String   @map("beer_name")
+  style         String
+  abv           Float
+  kegCapacityOz Float    @map("keg_capacity_oz")
+  remainingOz   Float    @map("remaining_oz")
+  // Empty-keg weight, used to convert scale readings (gross weight) into
+  // remaining fluid ounces. Null until a scale has reported for this tap.
+  tareWeightLbs Float?   @map("tare_weight_lbs")
+  finalGravity  Float?   @map("final_gravity")
+  temperatureC  Float?   @map("temperature_c")
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  // Guest-facing marketing copy — shown on the bartender rail, the guest
+  // table-ordering page, and the public /menu page.
+  description   String?
+  // Staff-only (tasting notes, allergens, why it's priced this way) —
+  // never rendered in any guest-facing component.
+  internalNotes String? @map("internal_notes")
+
+  variants     ItemVariant[]
+  pricingRules PricingRule[]
+
+  @@map("taps")
+}
+
+model Item {
+  id            String       @id @default(uuid())
+  name          String
+  category      ItemCategory
+  active        Boolean      @default(true)
+  taxCategoryId String       @map("tax_category_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Same split as Tap.description/internalNotes above — marketing copy
+  // for merch/food/can-bottle items vs. staff-only notes.
+  description   String?
+  internalNotes String? @map("internal_notes")
+
+  variants     ItemVariant[]
+  pricingRules PricingRule[]
+  taxCategory  TaxCategory   @relation(fields: [taxCategoryId], references: [id], onDelete: Restrict)
+
+  @@map("items")
+}
+
+/**
+ * Owner-managed tax rate bucket (e.g. "Beer", "Wine", "Food", "Merch",
+ * or whatever a given jurisdiction actually needs — deliberately not a
+ * fixed enum, since real-world tax quirks vary too much to anticipate
+ * in code: different rates for alcohol vs. food vs. merch is the
+ * baseline, but wine vs. beer, non-alcoholic beverages, and even
+ * province-controlled-alcohol-vs-brewery-sold distinctions (seen in
+ * some Canadian provinces) all need to be nameable and rateable by the
+ * owner, not hardcoded here). Every Item is assigned exactly one,
+ * always (fixed per item, never chosen at order time) — see
+ * lib/taxes.ts, which charges each order item its own category's taxes
+ * rather than one flat rate for the whole order.
+ */
+model TaxCategory {
+  id          String  @id @default(uuid())
+  name        String  @unique
+  // Exactly one category is the default — the fallback new items get
+  // assigned to wherever code creates an Item without the owner
+  // choosing a category explicitly (Toast CSV import, the auto-created
+  // crowler/growler variants in pourSizeService.ts, the dev seed
+  // script). Enforced in application code (taxCategoryService.ts), not
+  // a DB constraint — same rigor level as this app's other
+  // singleton/exactly-one-flag conventions (e.g. CashDrawerSession's
+  // "at most one OPEN row").
+  isDefault   Boolean @default(false) @map("is_default")
+
+  // The taxes this category charges, e.g. "Alcohol" = state + city +
+  // liquor tax; see lib/taxes.ts.
+  taxes Tax[]
+
+  items Item[]
+
+  @@map("tax_categories")
+}
+
+enum TaxKind {
+  // A percentage of the item's price (or, if compound, of its price plus
+  // the taxes applied before this one).
+  PERCENT
+  // A fixed amount for every item sold, e.g. a per-drink excise.
+  FLAT_PER_ITEM
+}
+
+/**
+ * One tax the venue charges and remits on its own: a national, state or
+ * local sales tax, a liquor tax, a landlord or licensing-bureau levy.
+ * Tax categories bundle these; an item is charged every active tax in
+ * its category, each computed per item and rounded per tax line across
+ * the bill (lib/taxes.ts). Payments snapshot the result per tax
+ * (PaymentTransactionTax), so editing a tax never rewrites history.
+ */
+model Tax {
+  id        String  @id @default(uuid())
+  name      String  @unique
+  kind      TaxKind @default(PERCENT)
+  // PERCENT: the rate in percent (6.25 = 6.25%). FLAT_PER_ITEM: dollars
+  // per item sold.
+  amount    Decimal @db.Decimal(10, 4)
+  // Applied to the price plus every earlier tax on the item (by
+  // sortOrder), as some jurisdictions require, instead of the price alone.
+  compound  Boolean @default(false)
+  sortOrder Int     @default(0) @map("sort_order")
+  // Retired taxes stay for history (past payments' snapshots name them)
+  // but are no longer charged.
+  active    Boolean @default(true)
+
+  categories TaxCategory[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("taxes")
+}
+
+/**
+ * What one payment charged for one tax, frozen at capture: the tax's name,
+ * kind and rate then, and the amount. Reports and the accounting export
+ * total these per tax, which is what each authority is remitted.
+ */
+model PaymentTransactionTax {
+  id                   String  @id @default(uuid())
+  paymentTransactionId String  @map("payment_transaction_id")
+  // Null if the tax was later deleted outright; the snapshot still stands.
+  taxId                String? @map("tax_id")
+  name                 String
+  kind                 TaxKind
+  rate                 Decimal @db.Decimal(10, 4)
+  amount               Decimal @db.Decimal(10, 2)
+
+  paymentTransaction PaymentTransaction @relation(fields: [paymentTransactionId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([paymentTransactionId])
+  @@index([taxId])
+  @@map("payment_transaction_taxes")
+}
+
+/**
+ * FULL_POUR is the anchor a tap is set up with (whatever size/price the
+ * owner chooses — 16oz, 20oz, a 14oz tulip, anything); HALF_POUR/
+ * QUARTER_POUR are always a fraction of that tap's own full pour;
+ * CROWLER/GROWLER are fixed real container sizes (32oz/64oz) regardless
+ * of the full pour's size, priced per-tap by the owner since real-world
+ * crowler/growler pricing isn't a clean multiple of the per-glass price.
+ * Null for every non-draft variant (merch/food/cans never have one) and
+ * for any variant tap setup didn't create (e.g. still Toast-import-only).
+ */
+enum PourSizeType {
+  FULL_POUR
+  HALF_POUR
+  QUARTER_POUR
+  FLIGHT
+  CROWLER
+  GROWLER
+}
+
+model ItemVariant {
+  id              String        @id @default(uuid())
+  itemId          String        @map("item_id")
+  name            String
+  price           Decimal       @db.Decimal(10, 2)
+  volumeOz        Float?        @map("volume_oz")
+  associatedTapId String?       @map("associated_tap_id")
+  pourSizeType    PourSizeType? @map("pour_size_type")
+  // Optional POS-external identifier (Toast's SKU/PLU, or similar from
+  // another import source) — carried through for reconciliation, not
+  // enforced unique here since a messy import shouldn't fail on a
+  // colliding/duplicated code.
+  sku             String?       @map("sku")
+
+  item               Item                @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  associatedTap      Tap?                @relation(fields: [associatedTapId], references: [id], onDelete: SetNull)
+  orderItems         OrderItem[]
+  guestOrderRequests GuestOrderRequest[]
+  pricingRules       PricingRule[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Lets tap setup upsert cleanly by (item, tap, type). Safe against all
+  // existing data: pourSizeType/associatedTapId are both NULL on every
+  // pre-existing row that isn't touched by the migration backfill below,
+  // and Postgres treats each NULL as distinct in a unique constraint.
+  @@unique([itemId, associatedTapId, pourSizeType])
+  @@map("item_variants")
+}
+
+/**
+ * An automatic, no-staff-action pricing discount — "happy hour" (a
+ * recurring weekly window) or "kick the keg" (move a specific slow/aging
+ * keg or item), or both at once. Exactly one of categoryScope/tapId/
+ * itemId/variantId is set, matching scopeType — the most SPECIFIC scope
+ * that matches a given variant wins if more than one rule could apply
+ * (VARIANT > ITEM > TAP > CATEGORY; see pricingRuleService.ts's
+ * resolvePrice). Exactly one schedule shape is populated, matching
+ * scheduleType: RECURRING (weekly day/time window), DATE_RANGE (a fixed
+ * one-off window), or MANUAL (staff/owner flips manualActivatedAt
+ * directly — a keg going flat isn't calendar-predictable). Time is
+ * compared against the server's own local wall-clock: this app runs
+ * on-prem at the venue (see ARCHITECTURE.md), so there's no separate
+ * venue-timezone concept to track, same implicit assumption every
+ * createdAt column already makes.
+ * The resolved price is recomputed fresh at both the point a guest/staff
+ * *sees* a price (GET /api/items, GET /api/guest/menu) and the point one
+ * is actually *charged* (orderService.ts::addOrderItemsToTab) — the
+ * charge never trusts a price a client saw earlier, the same principle
+ * already used for guest Stripe checkout amounts.
+ */
+model PricingRule {
+  id            String               @id @default(uuid())
+  name          String
+  active        Boolean              @default(true)
+  scopeType     PricingRuleScopeType @map("scope_type")
+  categoryScope ItemCategory?        @map("category_scope")
+  tapId         String?              @map("tap_id")
+  itemId        String?              @map("item_id")
+  variantId     String?              @map("variant_id")
+
+  scheduleType        PricingRuleScheduleType @map("schedule_type")
+  recurringDaysOfWeek Int[]                   @map("recurring_days_of_week")
+  recurringStartTime  String?                 @map("recurring_start_time")
+  recurringEndTime    String?                 @map("recurring_end_time")
+  rangeStart          DateTime?               @map("range_start")
+  rangeEnd            DateTime?               @map("range_end")
+  manualActivatedAt   DateTime?               @map("manual_activated_at")
+  manualExpiresAt     DateTime?               @map("manual_expires_at")
+
+  discountType  PricingRuleDiscountType @map("discount_type")
+  discountValue Decimal                 @map("discount_value") @db.Decimal(10, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tap     Tap?         @relation(fields: [tapId], references: [id], onDelete: Cascade)
+  item    Item?        @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  variant ItemVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@index([active])
+  @@map("pricing_rules")
+}
+
+// A physical table's guest-QR identity. The printed QR code encodes
+// qrToken (an opaque random string), never tableNumber directly — a small
+// sequential table number is trivially guessable/enumerable by anyone who
+// can reach the guest API at all (a real concern once that's reachable
+// beyond the taproom's own LAN, e.g. through a tunnel for remote menu
+// browsing), whereas qrToken isn't. tableNumber still exists as the
+// human-facing label staff actually use ("bring this to table 7").
+// Deliberately decoupled from Tab: a table's identity persists across
+// however many tabs get opened and closed at it over time.
+model Table {
+  id          String @id @default(uuid())
+  tableNumber Int    @unique @map("table_number")
+  qrToken     String @unique @map("qr_token")
+
+  // Position on the owner-configured floor map (Floor Plan Setup).
+  // Null means "not placed yet" — pre-existing tables land here on
+  // migration and the map UI falls back to a flat list until an owner
+  // places at least one table or seat.
+  posRow Int? @map("pos_row")
+  posCol Int? @map("pos_col")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("tables")
+}
+
+// A single bar seat on the floor map — independent identity from Table
+// (a bar has no guest-QR ordering, no capacity beyond one, and churns
+// faster), but otherwise the same shape and the same "occupied iff an
+// OPEN tab references it" convention as Table (see Tab.seatNumber).
+model Seat {
+  id         String @id @default(uuid())
+  seatNumber Int    @unique @map("seat_number")
+
+  posRow Int? @map("pos_row")
+  posCol Int? @map("pos_col")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("seats")
+}
+
+model Tab {
+  id        String    @id @default(uuid())
+  tabName   String    @map("tab_name")
+  cardToken String?   @map("card_token")
+  status    TabStatus @default(OPEN)
+  openedAt  DateTime  @default(now()) @map("opened_at")
+  closedAt  DateTime? @map("closed_at")
+
+  // Denormalized for receipt printing only. The source of truth for
+  // payment state is the PaymentTransaction ledger below — a tab can have
+  // more than one transaction (split bills), so there is no single
+  // "the" token/status on the tab itself anymore (see payments/README
+  // history: this replaced the old single Tab.paymentToken field).
+  cardLastFour String? @map("card_last_four")
+
+  // Physical table this tab is linked to for guest QR ordering. A table is
+  // considered "occupied" iff an OPEN tab references it; there is no
+  // separate reservation flag to release — paying the tab (status -> PAID)
+  // frees the table implicitly.
+  tableNumber Int? @map("table_number")
+
+  // Physical bar seat this tab is linked to, for the floor map's
+  // tap-an-empty-seat-to-open-a-walk-up-tab flow. Same convention as
+  // tableNumber: a plain int link (not an FK), "occupied iff an OPEN tab
+  // references it", mutually exclusive with tableNumber in practice but
+  // not enforced at the schema level (a bare walk-up tab has neither).
+  seatNumber Int? @map("seat_number")
+
+  orderItems          OrderItem[]
+  printJobs           PrintJob[]
+  guestOrderRequests  GuestOrderRequest[]
+  paymentTransactions PaymentTransaction[]
+  kitchenTickets      KitchenTicket[]
+  signatures          Signature[]
+
+  @@map("tabs")
+}
+
+// A customer's on-screen signature from the checkout kiosk flow —
+// captured on confirm, kept (not just used-and-discarded) so a
+// disputed charge can be reviewed, purged after
+// VenueFeatureFlags.signatureRetentionDays by SignatureRetentionService
+// (backend/src/signatures/), mirroring BackupService's own
+// start/stop/interval shape.
+model Signature {
+  id        String   @id @default(uuid())
+  tabId     String   @map("tab_id")
+  imageData Bytes    @map("image_data")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tab Tab @relation(fields: [tabId], references: [id], onDelete: Cascade)
+
+  @@map("signatures")
+}
+
+model OrderItem {
+  id               String   @id @default(uuid())
+  tabId            String   @map("tab_id")
+  variantId        String   @map("variant_id")
+  price            Decimal  @db.Decimal(10, 2)
+  volumeOzDeducted Float    @map("volume_oz_deducted")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  tab     Tab         @relation(fields: [tabId], references: [id], onDelete: Cascade)
+  variant ItemVariant @relation(fields: [variantId], references: [id])
+
+  guestOrderRequest GuestOrderRequest?
+  kitchenTicket     KitchenTicket?
+
+  @@map("order_items")
+}
+
+/**
+ * A drink a guest submitted from the mobile QR menu, awaiting bartender
+ * approval on the POS rail. Fulfilling one creates the real OrderItem
+ * (and deducts tap volume) through the same atomic path staff-entered
+ * orders use; rejecting one leaves the tab untouched.
+ */
+model GuestOrderRequest {
+  id              String                  @id @default(uuid())
+  tabId           String                  @map("tab_id")
+  variantId       String                  @map("variant_id")
+  status          GuestOrderRequestStatus @default(PENDING)
+  orderItemId     String?                 @unique @map("order_item_id")
+  createdAt       DateTime                @default(now()) @map("created_at")
+  resolvedAt      DateTime?               @map("resolved_at")
+  // Set by the guest client's offline queue (Phase 4, Milestone 2) — the
+  // same batch submitted twice (e.g. the server processed it but the
+  // client never saw the response before a Wi-Fi drop, then replayed it
+  // once back online) is detected by this rather than creating duplicate
+  // requests. Not globally unique: dedup is a service-layer check
+  // ("do any rows already exist for this tab+key"), not a DB constraint —
+  // see submitGuestOrderRequests(). Null for anything not submitted
+  // through the offline-queue-capable guest client.
+  clientRequestId String?                 @map("client_request_id")
+
+  tab       Tab         @relation(fields: [tabId], references: [id], onDelete: Cascade)
+  variant   ItemVariant @relation(fields: [variantId], references: [id])
+  orderItem OrderItem?  @relation(fields: [orderItemId], references: [id])
+
+  @@index([clientRequestId])
+  @@map("guest_order_requests")
+}
+
+enum KitchenTicketStatus {
+  PENDING
+  DONE
+}
+
+/**
+ * One row per FOOD-category OrderItem, created by the same
+ * addOrderItemsToTab call site that creates the OrderItem itself
+ * (orderService.ts) — reached identically whether the order came from a
+ * bartender station, the table-service handheld, or a fulfilled guest
+ * request, so kitchen routing needs no per-channel special-casing. Only
+ * created when VenueFeatureFlags.kitchenEnabled and kitchenTicketMode is
+ * TABLET or BOTH (see venueFeatureFlagsService.ts) — PRINTER-only mode
+ * prints a ticket instead, with no DB row at all (a kitchen ticket is
+ * time-sensitive; there's nothing useful to "retry" or track once it's
+ * either on paper or it isn't — see printing/kitchenTicket.ts).
+ */
+model KitchenTicket {
+  id          String              @id @default(uuid())
+  orderItemId String              @unique @map("order_item_id")
+  tabId       String              @map("tab_id")
+  tableNumber Int?                @map("table_number")
+  status      KitchenTicketStatus @default(PENDING)
+  createdAt   DateTime            @default(now()) @map("created_at")
+  completedAt DateTime?           @map("completed_at")
+
+  orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  tab       Tab       @relation(fields: [tabId], references: [id], onDelete: Cascade)
+
+  @@map("kitchen_tickets")
+}
+
+/**
+ * Fallback print queue: a receipt job is logged here whenever the raw
+ * ESC/POS buffer could not be delivered to the printer's LAN IP (offline,
+ * refused connection, timeout), so nothing is lost and the job can be
+ * retried or reprinted later.
+ */
+model PrintJob {
+  id          String         @id @default(uuid())
+  tabId       String         @map("tab_id")
+  printerIp   String         @map("printer_ip")
+  payload     Bytes
+  status      PrintJobStatus @default(PENDING)
+  error       String?
+  createdAt   DateTime       @default(now()) @map("created_at")
+  attemptedAt DateTime?      @map("attempted_at")
+
+  tab Tab @relation(fields: [tabId], references: [id], onDelete: Cascade)
+
+  @@map("print_jobs")
+}
+
+/**
+ * The current-state projection of a payment: one row per attempted charge
+ * (a tab may have several — split bills each get their own transaction).
+ * `idempotencyKey` is the mechanism that makes retries after a network
+ * timeout safe: a client resubmitting the same key gets the existing
+ * transaction's result instead of a second charge (see
+ * PaymentTransactionService.ts). AuditLedgerEntry is the append-only,
+ * never-mutated history of everything that happened to a transaction;
+ * this row is the mutable "where things stand now" summary of that
+ * history.
+ */
+model PaymentTransaction {
+  id             String                  @id @default(uuid())
+  tabId          String                  @map("tab_id")
+  idempotencyKey String                  @unique @map("idempotency_key")
+  providerId     String                  @map("provider_id")
+  state          PaymentTransactionState @default(PENDING)
+
+  // amount = subtotal + tax (the authorized/captured base). tipAmount is
+  // tracked separately — for most providers/flows it's baked into the same
+  // capture call (see paymentService.ts's checkoutTab); for a late tip
+  // (see below) it's the entire amount of its own separate transaction.
+  amount    Decimal @db.Decimal(10, 2)
+  tipAmount Decimal @default(0) @map("tip_amount") @db.Decimal(10, 2)
+
+  // The actual tax dollar amount folded into `amount` above, computed
+  // and stored at capture time (see paymentService.ts's checkoutTab) —
+  // NOT reconstructed later from a flat rate. Reporting (reportingService.ts)
+  // used to back-derive tax from `amount` using one venue-wide flat
+  // rate; that only worked because every item shared one rate. Once
+  // TaxCategory rates can vary per item, back-deriving from the
+  // blended amount alone is mathematically impossible, so the real
+  // computed figure is stored directly instead. Nullable only because
+  // rows captured before this field existed have no way to backfill it
+  // accurately — reportingService falls back to the old approximation
+  // for those specifically.
+  taxAmount Decimal? @map("tax_amount") @db.Decimal(10, 2)
+
+  // The bottle/can deposit dollar amount folded into `amount` above,
+  // computed and stored at capture time the same way taxAmount is (see
+  // lib/pricing.ts's computeDeposit) — a "state mandated" fee is the
+  // textbook case for needing its own remittance total, so this isn't
+  // reconstructed later either. Null whenever bottle deposits are
+  // disabled venue-wide or the order had no CAN_BOTTLE items, not just
+  // for rows that predate this column.
+  depositAmount Decimal? @map("deposit_amount") @db.Decimal(10, 2)
+
+  // When a REFUNDED transaction was refunded, and how much went back (a
+  // refund can be partial). Reports book a refund on its own business date,
+  // not the sale's: a refund days later must not rewrite a closed day.
+  // Null for every non-refunded transaction.
+  refundedAt     DateTime? @map("refunded_at")
+  refundedAmount Decimal?  @map("refunded_amount") @db.Decimal(10, 2)
+
+  // The processor's own reference for this charge (Stripe PaymentIntent
+  // id, Square Payment id, etc.) — needed to look the charge back up for
+  // capture/refund calls against the adapter.
+  providerTransactionId String? @map("provider_transaction_id")
+  declineReason         String? @map("decline_reason")
+  gatewayResponseRaw    Json?   @map("gateway_response_raw")
+
+  // The compliance record for saving a card at checkout time (see
+  // AuthRequest.saveCardForLaterUse) — required before a provider is asked
+  // to save/reuse a card_present card at all. False/null for the
+  // overwhelming majority of transactions, which never save a card.
+  // True when no real money changed hands: taken while the install was in
+  // practice mode (see payments/index.ts isPracticeSale). Stamped at
+  // creation, never changed. `install.sh sample-data` deletes tabs with
+  // their payments, so it refuses once any row here is false.
+  practice Boolean @default(false)
+
+  cardSaveConsentGiven Boolean   @default(false) @map("card_save_consent_given")
+  cardSaveConsentAt    DateTime? @map("card_save_consent_at")
+
+  // Set only when the provider actually returned a reusable card — both
+  // null unless a card was saved. Consumed later by chargeLateTip.
+  providerCustomerId   String? @map("provider_customer_id")
+  savedPaymentMethodId String? @map("saved_payment_method_id")
+
+  // Set on a LATE-TIP transaction row to point back at the already-
+  // CAPTURED transaction it's a tip for — a late tip is its own separate
+  // PaymentTransaction (own charge, own state-machine run), not a
+  // mutation of the original. Null for every other transaction.
+  parentTransactionId String?              @map("parent_transaction_id")
+  parentTransaction   PaymentTransaction?  @relation("LateTips", fields: [parentTransactionId], references: [id], onDelete: SetNull)
+  lateTips            PaymentTransaction[] @relation("LateTips")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tab              Tab                     @relation(fields: [tabId], references: [id], onDelete: Cascade)
+  auditEntries     AuditLedgerEntry[]
+  cashDrawerEvents CashDrawerEvent[]
+  // Per-tax breakdown of taxAmount, frozen at capture.
+  taxLines         PaymentTransactionTax[]
+
+  @@index([tabId])
+  @@index([parentTransactionId])
+  @@map("payment_transactions")
+}
+
+/**
+ * Append-only audit trail. Rows here are never updated or deleted — only ever inserted.
+ */
+model AuditLedgerEntry {
+  id            String   @id @default(uuid())
+  transactionId String   @map("transaction_id")
+  event         String
+  detail        Json?
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  transaction PaymentTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+
+  @@index([transactionId])
+  @@map("audit_ledger")
+}
+
+/**
+ * A staff member who can perform privileged (step-up-authenticated)
+ * actions — void, refund, admin settings, DB restore, managing this
+ * system itself. Routine sales never touch this table at all; it exists
+ * purely for the "fully log in for this one sensitive action, every
+ * time" flow — see privilegeService.ts. passwordHash is a
+ * self-describing "scrypt$<saltHex>$<hashHex>" string (passwordHashing.ts),
+ * not a bare hash — there is no other credential-hashing code anywhere
+ * else in this codebase to be consistent with.
+ */
+model StaffUser {
+  id           String   @id @default(uuid())
+  username     String   @unique
+  passwordHash String   @map("password_hash")
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  categories       StaffUserCategory[]
+  actions          PrivilegedActionLog[]
+  cashDrawerEvents CashDrawerEvent[]
+
+  @@map("staff_users")
+}
+
+/**
+ * One atomic gated operation — e.g. "VOID_TAB", "REFUND". Corresponds directly to a real requirePrivilege(key) call site in the routes; not something an operator creates through the UI, only assigns to categories.
+ */
+model Privilege {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  description String
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  categories PrivilegeCategoryPrivilege[]
+
+  @@map("privileges")
+}
+
+/**
+ * A named bundle of privileges (e.g. "Owner", "Shift Lead") that staff are assigned to — the unit of role assignment, not individual privilege grants (v1 deliberately doesn't support granting a privilege directly to one StaffUser, only through a category).
+ */
+model PrivilegeCategory {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+
+  privileges PrivilegeCategoryPrivilege[]
+  staff      StaffUserCategory[]
+
+  @@map("privilege_categories")
+}
+
+// The first many-to-many join table in this schema — every other relation
+// here is a plain one-to-many FK column. Given its own surrogate id (not a
+// composite @@id) to match the 100%-consistent convention of every other
+// model in this file, with @@unique enforcing "at most one row per pair"
+// instead.
+model PrivilegeCategoryPrivilege {
+  id          String @id @default(uuid())
+  categoryId  String @map("category_id")
+  privilegeId String @map("privilege_id")
+
+  category  PrivilegeCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  privilege Privilege         @relation(fields: [privilegeId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, privilegeId])
+  @@map("privilege_category_privileges")
+}
+
+model StaffUserCategory {
+  id          String @id @default(uuid())
+  staffUserId String @map("staff_user_id")
+  categoryId  String @map("category_id")
+
+  staffUser StaffUser         @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+  category  PrivilegeCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([staffUserId, categoryId])
+  @@map("staff_user_categories")
+}
+
+/**
+ * One row per privileged-action *attempt*, success or failure — a failed
+ * attempt (wrong password, or valid credentials lacking the privilege)
+ * is itself worth recording, not just successful ones. This is the audit
+ * trail the step-up design is built around: routine sales have no
+ * identity tracking at all, so this table is the *only* place "who did
+ * this" is ever recorded in the whole system.
+ */
+model PrivilegedActionLog {
+  id           String   @id @default(uuid())
+  staffUserId  String   @map("staff_user_id")
+  privilegeKey String   @map("privilege_key")
+  action       String
+  targetType   String?  @map("target_type")
+  targetId     String?  @map("target_id")
+  success      Boolean
+  detail       Json?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  staffUser StaffUser @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+
+  @@index([staffUserId])
+  @@map("privileged_action_log")
+}

@@ -1,0 +1,60 @@
+# "Origin" demo overlay — for a host that sits BEHIND an externally-
+# managed reverse proxy rather than owning its own public IP/TLS. Layers
+# on top of docker-compose.prod.yml ONLY (no docker-compose.tls.yml —
+# there's no certificate for this container to manage, the reverse proxy
+# terminates TLS):
+#
+#   docker compose -f docker-compose.prod.yml -f docker-compose.demo-origin.yml \
+#     --env-file .env.demo up -d --build
+#
+# See docs/demo-deployment.md's "Origin behind an external reverse
+# proxy" section for the reverse-proxy config this pairs with, and
+# docker-compose.demo.yml's own header comment for the sibling
+# "own-your-own-TLS" variant this was adapted from (same MOCK-payment
+# force-override reasoning applies here unchanged).
+name: taproom-demo
+
+services:
+  # freebeer-demo-*: never the same names as a real install or CI on the
+  # same Docker host (see docker-compose.prod.yml's container_name note).
+  postgres:
+    container_name: freebeer-demo-postgres
+
+  mqtt-broker:
+    container_name: freebeer-demo-mqtt
+
+  pos-backend:
+    container_name: freebeer-demo-backend
+    environment:
+      # Keeps card payments in practice mode and the published owner
+      # login unchangeable even for visitors signed in as the owner
+      # (backend/src/lib/demoMode.ts); saved settings would otherwise
+      # override the PAYMENT_PROVIDER force below.
+      DEMO_MODE: "true"
+      PAYMENT_PROVIDER: MOCK
+      PAYMENT_PROVIDER_CONFIG: ""
+      GUEST_PAYMENT_PROVIDER: ""
+      GUEST_PAYMENT_PROVIDER_CONFIG: ""
+
+  pos-frontend:
+    container_name: freebeer-demo-frontend
+    build:
+      args:
+        VITE_DEMO_MODE: "true"
+    environment:
+      DEMO_DOMAIN_ROOT: ${DEMO_DOMAIN_ROOT}
+      DEMO_TABLE_QR_TOKEN: ${DEMO_TABLE_QR_TOKEN:-demo-table}
+    volumes:
+      - ./frontend/nginx.demo-origin.conf.template:/etc/nginx/templates/default.conf.template:ro
+    # !reset, not a plain override — Compose merges list-type keys like
+    # `ports` by APPENDING across files, not replacing (same gotcha as
+    # env_file in docker-compose.demo.yml); without !reset this would
+    # publish BOTH docker-compose.prod.yml's own :80 AND this port,
+    # leaving :80 bound and available for the reverse proxy to collide
+    # with (caught by validating `docker compose config`, not by
+    # inspection).
+    ports: !override
+      # Internal-only — the reverse proxy is what's actually public.
+      # Change DEMO_ORIGIN_PORT in .env.demo if 8080 collides with
+      # something else already running on this host.
+      - "${DEMO_ORIGIN_PORT:-8080}:80"

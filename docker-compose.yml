@@ -1,0 +1,45 @@
+# Local dev database only (Postgres for `npm run dev` + a separate test DB).
+# Named explicitly so this never shares a Compose project with
+# docker-compose.prod.yml when both are run from the same checkout.
+name: freebeer-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: freebeer-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: freebeer
+      POSTGRES_PASSWORD: freebeer
+      POSTGRES_DB: freebeer
+    ports:
+      - "5432:5432"
+    volumes:
+      - freebeer_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U freebeer -d freebeer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  postgres_test:
+    image: postgres:16-alpine
+    container_name: freebeer-postgres-test
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: freebeer
+      POSTGRES_PASSWORD: freebeer
+      POSTGRES_DB: freebeer_test
+    ports:
+      - "5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U freebeer -d freebeer_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  freebeer_pg_data:
+    name: freebeer_pg_data

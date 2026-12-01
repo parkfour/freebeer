@@ -1,0 +1,46 @@
+# Optional public-internet exposure via Cloudflare Tunnel — see docs/step-by-step.md's
+# "Exposing read-only... to the public internet" section for the why and
+# ARCHITECTURE.md's tunnel section for the how. Layer this on top of
+# docker-compose.prod.yml (and optionally docker-compose.tls.yml — the
+# two are independent; this tunnel doesn't need or use the LAN TLS cert
+# at all, Cloudflare terminates TLS at its own edge for tunnel traffic):
+#
+#   docker compose -f docker-compose.prod.yml -f docker-compose.tunnel.yml --env-file .env.prod up -d --build
+#
+# No inbound port-forward, ever: cloudflared makes an *outbound*
+# connection from this box to Cloudflare; nothing needs to be opened on
+# your router. Setup is mostly done in the Cloudflare Zero Trust
+# dashboard, not here — see docs/step-by-step.md:
+#   1. Networks -> Tunnels -> Create a tunnel -> Cloudflared -> copy the
+#      token it gives you into CLOUDFLARE_TUNNEL_TOKEN in .env.prod.
+#   2. In that same tunnel's "Public Hostnames" tab, add one routing to
+#      http://pos-frontend-public:80 — that's this file's whole point:
+#      a second, separate nginx (same image, different config) that can
+#      only ever reach the read-only menu, never the bartender rail or
+#      /api/admin/*, regardless of how the tunnel's own hostname routing
+#      is configured. Defense in depth: even a dashboard misconfiguration
+#      pointing the tunnel at the wrong place can't expose more than
+#      pos-frontend-public itself is capable of proxying to.
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:2026.8.3
+    restart: always
+    command: ["tunnel", "--no-autoupdate", "run", "--token", "${CLOUDFLARE_TUNNEL_TOKEN}"]
+    depends_on:
+      - pos-frontend-public
+    networks:
+      - taproom
+
+  # Deliberately not pos-frontend itself, and no ports published — only
+  # reachable from cloudflared, over the internal docker network.
+  pos-frontend-public:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: always
+    command: ["/bin/sh", "-c", "cp /etc/nginx/conf.d-public/default.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"]
+    depends_on:
+      pos-backend:
+        condition: service_healthy
+    networks:
+      - taproom

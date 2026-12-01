@@ -1,0 +1,276 @@
+# Gitea Actions CI. Runs on a self-hosted act_runner (Docker executor).
+#
+# Notes for this instance:
+#   - `runs-on: ubuntu-latest` assumes your act_runner has a label matching
+#     that (act_runner's default config ships one pointing at a Docker
+#     image). If your runner uses different labels, update the `runs-on`
+#     values below to match (check /etc/act_runner/config.yaml or wherever
+#     yours lives, under `runner.labels`).
+#   - `actions/checkout` and `actions/setup-node` are fetched from GitHub by
+#     default. If this Gitea instance has actions network access disabled
+#     or points ACTIONS.DEFAULT_ACTIONS_URL somewhere else, swap these for
+#     whatever your instance mirrors.
+#   - The `docker-build` job needs the runner to have a working `docker`
+#     CLI (Docker-in-Docker or a mounted host socket). If your runner
+#     doesn't have that, delete that job — the test jobs don't need it.
+#
+# Pinned to Node 22 to match the production Docker images (backend/Dockerfile,
+# frontend/Dockerfile) — this is deliberate: a real bug (Prisma enum imports
+# breaking under Node 22's stricter CJS/ESM interop) only showed up under
+# Node 22 and passed silently under other majors, so CI and production
+# should always run the same major version.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: freebeer
+          POSTGRES_PASSWORD: freebeer
+          POSTGRES_DB: freebeer_test
+        # No host port binding: this runner executes the job itself inside a
+        # container (act_runner's Docker executor), on the same per-job
+        # Docker network as this service — so it's reachable by service name
+        # ("postgres") without publishing to the runner host at all.
+        # Publishing to a fixed host port (5432:5432) previously failed here
+        # with "address already in use" since that port was already taken on
+        # the runner machine.
+        options: >-
+          --health-cmd "pg_isready -U freebeer -d freebeer_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://freebeer:freebeer@postgres:5432/freebeer_test?schema=public
+      MQTT_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # postgresql-client-16 specifically, not the distro's default
+      # "postgresql-client" — verified 2026-09-01 that a newer client
+      # (e.g. 17) dumps a session-config SET line the postgres:16 server
+      # above doesn't recognize, making pg_restore exit non-zero on an
+      # otherwise-successful restore. Production matches versions
+      # exactly (postgresql16-client + postgres:16-alpine); this keeps
+      # CI matching the same way rather than trusting whatever the
+      # runner's default happens to resolve to.
+      - name: Install postgresql-client-16 (matches the postgres:16-alpine service above)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -sSf -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
+      - name: Prisma generate
+        run: npm run prisma:generate --workspace backend
+
+      - name: Apply migrations to the CI database
+        run: npm run prisma:deploy --workspace backend
+
+      - name: Typecheck + build
+        run: npm run build --workspace backend
+
+      - name: Test (real Postgres, no mocks)
+        run: npm run test --workspace backend
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # oxlint over both workspaces; any warning fails the build.
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck + build
+        run: npm run build --workspace frontend
+
+      - name: Test
+        run: npm run test --workspace frontend
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend production image
+        run: docker build -f backend/Dockerfile -t freebeer-backend:ci .
+
+      - name: Build frontend production image
+        run: docker build -f frontend/Dockerfile -t freebeer-frontend:ci .
+
+  # Brings up the *entire* production stack (postgres, mqtt-broker,
+  # pos-backend, pos-frontend) via docker-compose.prod.yml, the same way
+  # install.sh does on real hardware, and proves the whole thing actually
+  # works together — not just that each image builds in isolation.
+  #
+  # Health checks run via `docker compose exec` (executing *inside* each
+  # service's own container) rather than curling a published host port.
+  # This runner mounts the host's Docker socket for job containers
+  # (Docker-outside-of-Docker), which means the job step's own "localhost"
+  # is a different network namespace than the docker-compose stack's
+  # published ports — `exec` sidesteps that entirely and works regardless
+  # of the runner's exact networking setup.
+  #
+  # Each run gets its own Compose project name (-p) so concurrent or
+  # back-to-back CI runs on the same runner host never collide over
+  # container/volume/network names — the same class of bug that once made
+  # this file's dev and prod stacks fight over the same Postgres container.
+  compose-up:
+    runs-on: ubuntu-latest
+    needs: docker-build
+    env:
+      COMPOSE_PROJECT: taproom-ci-${{ github.run_id }}
+      # Container names CI alone uses; see docker-compose.prod.yml's
+      # container_name note. The demo on this same host uses freebeer-demo-*.
+      CONTAINER_PREFIX: freebeer-ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare a CI env file (safe placeholder values — this stack is ephemeral and torn down at the end of this job)
+        run: |
+          cp .env.prod.example .env.prod
+          # This runner's host already has something bound to :80 (and the
+          # container/network namespace differences of a Docker-outside-of-
+          # Docker executor mean that isn't this job's to reclaim) — every
+          # verification step below reaches pos-frontend via `docker compose
+          # exec`, not the published host port, so which port it's on
+          # doesn't matter here. A real deploy should leave this unset.
+          echo "FRONTEND_HTTP_PORT=18080" >> .env.prod
+          # Same for MQTT: the demo on this host already publishes 1883.
+          echo "MQTT_HOST_PORT=11883" >> .env.prod
+
+      # Container names are literal (Compose doesn't namespace them per -p
+      # project), so a run that was killed before its "Tear down" step
+      # leaves freebeer-ci-* containers behind and the next run's `up` hits
+      # "name already in use". Only CI ever uses the freebeer-ci- prefix
+      # (the demo on this host is freebeer-demo-*, a real install
+      # taproom-*), so removing them by name can't touch anything else.
+      - name: Remove any leftover containers from a previous CI run
+        run: |
+          docker ps -aq --filter "name=^/freebeer-ci-(postgres|mqtt|backend|frontend)$" | xargs -r docker rm -f
+
+      - name: Build and start the full production stack
+        run: docker compose -f docker-compose.prod.yml -p "$COMPOSE_PROJECT" --env-file .env.prod up -d --build
+
+      - name: Wait for pos-backend's /health endpoint
+        run: |
+          set -e
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.prod.yml -p "$COMPOSE_PROJECT" exec -T pos-backend \
+                node -e "require('http').get('http://localhost:4000/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"; then
+              echo "pos-backend is healthy"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "pos-backend never became healthy after 60s"
+          exit 1
+
+      - name: Wait for pos-frontend's /health endpoint
+        run: |
+          set -e
+          # 127.0.0.1, not localhost — see the matching comment on
+          # frontend/Dockerfile's HEALTHCHECK for why.
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.prod.yml -p "$COMPOSE_PROJECT" exec -T pos-frontend \
+                wget -qO- http://127.0.0.1/health; then
+              echo "pos-frontend is healthy"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "pos-frontend never became healthy after 60s"
+          exit 1
+
+      # Uses the guest menu, not /api/taps: this request comes from inside
+      # the frontend container (127.0.0.1), which is outside CI's placeholder
+      # STAFF_VLAN_CIDR, and nginx refuses staff routes to anything outside
+      # it. The guest menu still reads the tap list from Postgres, so it
+      # proves the same nginx -> backend -> database path.
+      - name: Verify nginx proxies /api through to the backend + Postgres
+        run: |
+          set -e
+          # A real install starts blank (only DEMO_MODE seeds), so the menu's
+          # tap list is empty here; its presence still proves the round trip.
+          docker compose -f docker-compose.prod.yml -p "$COMPOSE_PROJECT" exec -T pos-frontend \
+            wget -qO- http://127.0.0.1/api/guest/menu | grep -q '"taps":\['
+
+      - name: Dump service logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.prod.yml -p "$COMPOSE_PROJECT" logs
+
+      - name: Tear down (including volumes — nothing here should persist between runs)
+        if: always()
+        run: docker compose -f docker-compose.prod.yml -p "$COMPOSE_PROJECT" --env-file .env.prod down -v
+
+  # Copies each new commit on master to the public GitHub mirror
+  # (scripts/publish-mirror.sh, the same scheme as foqb), and version tags
+  # along with it. Skipped until the MIRROR_* secrets are set; see
+  # docs/development.md "Public mirror".
+  publish:
+    needs: [backend, frontend]
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Publish to the public mirror
+        env:
+          MIRROR_REPO: ${{ secrets.MIRROR_REPO }}
+          MIRROR_DEPLOY_KEY: ${{ secrets.MIRROR_DEPLOY_KEY }}
+          MIRROR_AUTHOR_NAME: ${{ secrets.MIRROR_AUTHOR_NAME }}
+          MIRROR_AUTHOR_EMAIL: ${{ secrets.MIRROR_AUTHOR_EMAIL }}
+          MIRROR_REPLACE_EMAILS: ${{ secrets.MIRROR_REPLACE_EMAILS }}
+        run: |
+          if [ -z "$MIRROR_REPO" ] || [ -z "$MIRROR_DEPLOY_KEY" ]; then
+            echo "Mirror secrets not set; skipping"
+            exit 0
+          fi
+          # Base64 on one line: Gitea's runner logs a multi-line secret unmasked.
+          case "$MIRROR_DEPLOY_KEY" in -----*)
+            echo "::error::MIRROR_DEPLOY_KEY must be base64 on one line (base64 -w0 keyfile)"; exit 1 ;;
+          esac
+          key=$(mktemp)
+          trap 'rm -f "$key" "$key.known_hosts"' EXIT
+          printf '%s' "$MIRROR_DEPLOY_KEY" | base64 -d > "$key"
+          chmod 600 "$key"
+          # GitHub's published SSH host key, so the push can't be intercepted.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$key.known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$key.known_hosts"
+          case "$GITHUB_REF" in
+            refs/tags/*) scripts/publish-mirror.sh --tags-only "$MIRROR_REPO" master ;;
+            *) scripts/publish-mirror.sh "$MIRROR_REPO" master ;;
+          esac

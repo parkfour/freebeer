@@ -1,0 +1,3 @@
+-- AlterEnum
+ALTER TYPE "TabStatus" ADD VALUE 'AWAITING_TIP';
+

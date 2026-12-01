@@ -1,0 +1,109 @@
+# TLS variant of nginx.conf.template — used only when TLS is enabled (see
+# docker-compose.tls.yml). Not picked up by the base nginx image's own
+# envsubst-on-templates step (it lives outside /etc/nginx/templates/,
+# deliberately — see frontend/tls-reload-loop.sh, which envsubst's this
+# file itself before nginx starts, since two templates both landing in
+# /etc/nginx/templates/ would generate two conflicting listen-80 configs).
+#
+# Port 80 does two things:
+#  - requests for TLS_DOMAIN itself redirect to HTTPS (except /health, which
+#    stays plain so frontend/Dockerfile's HEALTHCHECK needs no TLS);
+#  - any other name, above all http://taproom.local, still gets the app over
+#    plain HTTP. That's the fallback for when TLS_DOMAIN can't be looked up
+#    (internet down and no local DNS record on the router): mDNS needs no
+#    internet, so staff can always reach the POS there. Card entry on guests'
+#    phones only works on the HTTPS address.
+server {
+  listen 80;
+  server_name ${TLS_DOMAIN};
+
+  location /health {
+    access_log off;
+    return 200 "ok\n";
+    add_header Content-Type text/plain;
+  }
+
+  location / {
+    return 301 https://${TLS_DOMAIN}$request_uri;
+  }
+}
+
+server {
+  listen 80 default_server;
+  server_name _;
+
+  root /usr/share/nginx/html;
+  index index.html;
+
+  gzip on;
+  gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+  set $forwarded_proto $scheme;
+  include /etc/nginx/conf.d/api-locations.inc;
+
+  location /health {
+    access_log off;
+    return 200 "ok\n";
+    add_header Content-Type text/plain;
+  }
+
+  location ~* \.(?:js|css|woff2?|svg|png|jpg|jpeg|webp|ico)$ {
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "same-origin" always;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, immutable";
+  }
+
+  location / {
+    try_files $uri /index.html;
+  }
+}
+
+server {
+  listen 443 ssl;
+  server_name _;
+
+  # Written by lego (backend/../cert-init and cert-renew services, see
+  # docker-compose.tls.yml) into the taproom_certs volume this container
+  # also mounts. TLS_DOMAIN is the same hostname used to request the
+  # certificate — see .env.prod.example.
+  ssl_certificate     /certs/certificates/${TLS_DOMAIN}.crt;
+  ssl_certificate_key /certs/certificates/${TLS_DOMAIN}.key;
+  ssl_protocols TLSv1.2 TLSv1.3;
+
+  root /usr/share/nginx/html;
+  index index.html;
+
+  gzip on;
+  gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+  # API routing, staff-network gating and security headers live in one
+  # shared file, nginx.api-locations.inc.template (see its header).
+  set $forwarded_proto $scheme;
+  include /etc/nginx/conf.d/api-locations.inc;
+
+  location /health {
+    access_log off;
+    return 200 "ok\n";
+    add_header Content-Type text/plain;
+  }
+
+  # Static assets: long cache (filenames are content-hashed by Vite).
+  location ~* \.(?:js|css|woff2?|svg|png|jpg|jpeg|webp|ico)$ {
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "same-origin" always;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, immutable";
+  }
+
+  # Single-page app: both the bartender rail ("/") and the guest portal
+  # ("/menu", "/table/:qrToken") are client-side React Router routes, so
+  # every non-file path falls back to index.html.
+  location / {
+    try_files $uri /index.html;
+  }
+}

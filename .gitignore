@@ -1,0 +1,27 @@
+node_modules/
+dist/
+build/
+.env
+.env.*
+!.env.*.example
+*.log
+.DS_Store
+frontend/node_modules
+backend/node_modules
+# npm workspaces: only the root package-lock.json is authoritative.
+backend/package-lock.json
+frontend/package-lock.json
+coverage/
+qrcodes/
+
+
+# Local Claude Code session state, not project content
+.claude/
+CLAUDE.md
+
+# Local tool caches, not project content
+.rtk/
+graphify-out/
+
+# Built scale firmware (hardware/firmware/README.md)
+hardware/firmware/*.bin

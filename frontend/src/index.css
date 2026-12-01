@@ -1,0 +1,120 @@
+@import "tailwindcss";
+
+/*
+ * Phase 3.7 theme tokens. Set once on the document root by
+ * ThemeProvider (via [data-theme]) and consumed everywhere else through
+ * plain CSS var() references (Tailwind arbitrary-value classes like
+ * bg-[var(--pos-surface)]) — no component needs to know which theme is
+ * active, it just reads the current values of these variables.
+ *
+ * The unqualified :root block below IS the toast-dark theme, so the very
+ * first paint (before ThemeProvider's initial GET /api/admin/settings
+ * resolves) already matches this app's original look — no flash of
+ * differently-themed content while loading.
+ */
+:root {
+  color-scheme: dark;
+
+  --pos-bg: #1e1e1e;
+  --pos-surface: #262626;
+  --pos-surface-border: #3a3a3a;
+  --pos-text: #ffffff;
+  --pos-text-muted: #a3a3a3;
+  --pos-accent: #ff6b00;
+  --pos-accent-contrast: #1e1e1e;
+  --pos-grid-gap: 4px;
+  /* --pos-radius rounds containers (cards, panels, modals);
+     --pos-radius-control rounds single-line controls (buttons, inputs,
+     selects). Same value unless a theme wants pill-shaped controls. */
+  --pos-radius: 0.5rem;
+  --pos-radius-control: var(--pos-radius);
+  --pos-font-weight: 500;
+  --pos-shadow: none;
+
+  /* Status text (errors, warnings/pending, success). Per theme because a
+     shade that reads on a dark surface is illegible on a light one. */
+  --pos-danger: #f87171;
+  --pos-warning: #fbbf24;
+  --pos-success: #34d399;
+}
+
+:root[data-theme="square-light"] {
+  color-scheme: light;
+
+  --pos-bg: #f7f7f7;
+  --pos-surface: #ffffff;
+  --pos-surface-border: #e5e5e5;
+  --pos-text: #2a2a2a;
+  --pos-text-muted: #6b6b6b;
+  /* #006aff was 4.4:1 against the page background; this clears 4.5:1. */
+  --pos-accent: #0062eb;
+  --pos-accent-contrast: #ffffff;
+  --pos-grid-gap: 12px;
+  /* Pill-shaped controls (Square's look), but cards and modals stay at
+     12px: a pill radius on those turned them into ovals that clipped
+     their own content. */
+  --pos-radius: 12px;
+  --pos-radius-control: 9999px;
+  --pos-font-weight: 600;
+  --pos-shadow: none;
+
+  --pos-danger: #b91c1c;
+  --pos-warning: #b45309;
+  --pos-success: #047857;
+}
+
+:root[data-theme="clover-tactile"] {
+  /* Clover's register is light: white tiles on a pale grey page, green
+     for the selected category and the pay button, soft tile shadows. */
+  color-scheme: light;
+
+  --pos-bg: #f2f4f3;
+  --pos-surface: #ffffff;
+  --pos-surface-border: #dde2df;
+  --pos-text: #1f2a24;
+  --pos-text-muted: #5c6b63;
+  /* 4.5:1 as text on the page background, 5:1 under white text. */
+  --pos-accent: #18804a;
+  --pos-accent-contrast: #ffffff;
+  --pos-grid-gap: 8px;
+  --pos-radius: 0.5rem;
+  --pos-font-weight: 600;
+  --pos-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+
+  --pos-danger: #b91c1c;
+  --pos-warning: #b45309;
+  --pos-success: #047857;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--pos-bg);
+}
+
+body {
+  font-family: system-ui, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Venue Layout's table QR sheet (TableQrSheet.tsx): print only the sheet. */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-sheet,
+  .print-sheet * {
+    visibility: visible;
+  }
+  .print-sheet {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+    overflow: visible !important;
+  }
+  .print-hide {
+    display: none !important;
+  }
+}

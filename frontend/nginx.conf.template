@@ -1,0 +1,38 @@
+server {
+  listen 80;
+  server_name _;
+
+  root /usr/share/nginx/html;
+  index index.html;
+
+  gzip on;
+  gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+  # API routing, staff-network gating and security headers live in one
+  # shared file, nginx.api-locations.inc.template (see its header).
+  set $forwarded_proto $scheme;
+  include /etc/nginx/conf.d/api-locations.inc;
+
+  location /health {
+    access_log off;
+    return 200 "ok\n";
+    add_header Content-Type text/plain;
+  }
+
+  # Static assets: long cache (filenames are content-hashed by Vite).
+  location ~* \.(?:js|css|woff2?|svg|png|jpg|jpeg|webp|ico)$ {
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "same-origin" always;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, immutable";
+  }
+
+  # Single-page app: both the bartender rail ("/") and the guest portal
+  # ("/menu", "/table/:tableId") are client-side React Router routes, so
+  # every non-file path falls back to index.html.
+  location / {
+    try_files $uri /index.html;
+  }
+}

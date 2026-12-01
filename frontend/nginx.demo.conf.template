@@ -1,0 +1,118 @@
+# Demo-deployment variant of nginx.tls.conf.template — see
+# docs/demo-deployment.md for the full setup this belongs to. NOT baked
+# into the production image (unlike nginx.tls.conf.template/
+# nginx.public.conf) — it's bind-mounted in by docker-compose.demo.yml,
+# since this is a rare, opt-in mode only one deployment (the public
+# pitch demo) ever uses, not something worth adding to every image.
+#
+# Deliberately "wide open" (explicit product decision, not an oversight):
+# all three demo-*.${DEMO_DOMAIN_ROOT} hostnames serve the exact same
+# full, unrestricted app — this is NOT trying to reproduce the real
+# Staff VLAN / Guest VLAN network separation for visitors (that's a
+# LAN-topology property no single public nginx listener can fake
+# convincingly anyway, once one hostname can already reach every route).
+# The only thing that differs per hostname is which page a bare "/"
+# request lands on, so each of the three URLs opens on the view its name
+# promises — every other route is still reachable from any of the three,
+# since it's all one shared demo backend/database underneath.
+#
+# STAFF_VLAN_CIDR must be set to 0.0.0.0/0 in .env.demo for this to work
+# at all — the real value (a private LAN subnet) would refuse every
+# request to /api/admin/* here, since a real internet visitor's IP is
+# never inside a private range. See .env.demo.example's own warning:
+# this is only ever correct for a disposable, nightly-reset public demo,
+# never for a real venue.
+# Each demo-customer visit lands on one of the four demo tables at random
+# (seeded by scripts/demo-floor-plan.sql as <token>-1 .. -4). With a single
+# table, two people trying the demo at once shared one tab, because a table
+# has at most one open tab. Once redirected, the table is in the URL, so a
+# visitor keeps it across reloads.
+split_clients "$request_id" $demo_table_token {
+  25%  ${DEMO_TABLE_QR_TOKEN}-1;
+  25%  ${DEMO_TABLE_QR_TOKEN}-2;
+  25%  ${DEMO_TABLE_QR_TOKEN}-3;
+  *    ${DEMO_TABLE_QR_TOKEN}-4;
+}
+
+map $host $demo_landing {
+  ~*^demo-customer\.  /table/$demo_table_token;
+  ~*^demo-offsite\.   /menu;
+  # Empty, not "/" — demo-internal's landing page already IS "/", so
+  # there's nothing to redirect to. A bare `return 302 /` for every host
+  # 302s "/" to itself, an infinite redirect loop in a real browser (see
+  # nginx.demo-origin.conf.template's identical fix, caught live).
+  default             "";
+}
+
+server {
+  listen 80;
+  server_name demo-internal.${DEMO_DOMAIN_ROOT} demo-customer.${DEMO_DOMAIN_ROOT} demo-offsite.${DEMO_DOMAIN_ROOT};
+
+  location /health {
+    access_log off;
+    return 200 "ok\n";
+    add_header Content-Type text/plain;
+  }
+
+  location / {
+    return 301 https://$host$request_uri;
+  }
+}
+
+server {
+  listen 443 ssl;
+  server_name demo-internal.${DEMO_DOMAIN_ROOT} demo-customer.${DEMO_DOMAIN_ROOT} demo-offsite.${DEMO_DOMAIN_ROOT};
+
+  # lego names the cert file after the FIRST --domains entry passed to
+  # it (see docker-compose.demo.yml's cert-init override) — TLS_DOMAIN
+  # must be set to that same first hostname in .env.demo for this path
+  # to resolve to the real cert.
+  ssl_certificate     /certs/certificates/${TLS_DOMAIN}.crt;
+  ssl_certificate_key /certs/certificates/${TLS_DOMAIN}.key;
+  ssl_protocols TLSv1.2 TLSv1.3;
+
+  root /usr/share/nginx/html;
+  index index.html;
+
+  gzip on;
+  gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+  # API routing, staff-network gating and security headers live in one
+  # shared file, nginx.api-locations.inc.template (see its header).
+  set $forwarded_proto $scheme;
+  # The staff checks in there still run; .env.demo's STAFF_VLAN_CIDR=0.0.0.0/0
+  # makes them pass for everyone, by deliberate choice (see this file's header).
+  include /etc/nginx/conf.d/api-locations.inc;
+
+  location /health {
+    access_log off;
+    return 200 "ok\n";
+    add_header Content-Type text/plain;
+  }
+
+  location ~* \.(?:js|css|woff2?|svg|png|jpg|jpeg|webp|ico)$ {
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "same-origin" always;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, immutable";
+  }
+
+  # The one real difference from nginx.tls.conf.template: a bare "/"
+  # redirects per-hostname via the $demo_landing map above, so each of
+  # the three URLs opens on the view its name promises. Every other path
+  # (including "/" on demo-internal, which maps to itself) falls through
+  # to the SPA shell exactly as it always does — nothing here narrows
+  # which routes are reachable once you're in the app.
+  location = / {
+    if ($demo_landing) {
+      return 302 $demo_landing;
+    }
+    try_files $uri /index.html;
+  }
+
+  location / {
+    try_files $uri /index.html;
+  }
+}

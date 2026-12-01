@@ -1,0 +1,106 @@
+# Optional TLS overlay — real, browser-trusted HTTPS via Let's Encrypt's
+# DNS-01 challenge (see docs/step-by-step.md, "TLS (optional)" and ARCHITECTURE.md's
+# TLS section for the why). Layer this on top of docker-compose.prod.yml
+# rather than editing it directly, so a default deploy (plain HTTP,
+# LAN-only, no domain/DNS-provider account needed) is completely
+# unaffected:
+#
+#   docker compose -f docker-compose.prod.yml -f docker-compose.tls.yml --env-file .env.prod up -d --build
+#
+# DNS-01 (not the more common HTTP-01) deliberately: it proves domain
+# ownership via a DNS TXT record instead of an inbound HTTP request, so
+# this box never needs a port forwarded or to be reachable from the
+# internet at all — it just needs a real domain name (pointed, via a
+# normal DNS A record, at wherever this box is actually reachable — a
+# LAN IP is fine; see docs/step-by-step.md) and occasional outbound access to the DNS
+# provider's API and Let's Encrypt's servers to renew (~every 60 days).
+#
+# Provider-agnostic by design: lego (the ACME client used here) supports
+# 100+ DNS providers, selected purely by the LEGO_DNS_PROVIDER env var —
+# nothing about the image or this file is Cloudflare-specific, even
+# though that's the one actually set up and tested. Whichever provider
+# you use, it needs its own credential env var(s) — see
+# https://go-acme.github.io/lego/dns/ for the full list and each
+# provider's specific variable names (Cloudflare's is CF_DNS_API_TOKEN,
+# set in .env.prod — scope that token to Zone:DNS:Edit on just this one
+# zone, nothing broader).
+
+services:
+  # One-shot: issues the initial certificate if one doesn't already exist
+  # in the volume, then exits. pos-frontend waits on this completing
+  # successfully before it starts at all — it has nothing to serve HTTPS
+  # with otherwise. Safe to re-run (e.g. on every `up`): idempotent on
+  # the certificate file already being present, matching this codebase's
+  # usual get-or-create convention rather than reissuing (and burning
+  # Let's Encrypt rate limit) every time.
+  cert-init:
+    image: goacme/lego:v4.33.0
+    # Not just CF_DNS_API_TOKEN explicitly: whichever DNS provider
+    # LEGO_DNS_PROVIDER names, its own credential var(s) need to reach
+    # this container too, and this repo can't enumerate all 100+ of
+    # lego's supported providers' variable names here. env_file passes
+    # everything in .env.prod through, so this stays correct no matter
+    # which provider (and its own credential vars) a deployer adds.
+    env_file:
+      - .env.prod
+    volumes:
+      - taproom_certs:/certs
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        if [ -f "/certs/certificates/${TLS_DOMAIN}.crt" ]; then
+          echo "cert-init: certificate for ${TLS_DOMAIN} already exists, skipping."
+          exit 0
+        fi
+        /lego --accept-tos --email="${TLS_EMAIL}" --dns "${LEGO_DNS_PROVIDER:-cloudflare}" \
+          --domains="${TLS_DOMAIN}" --path=/certs run
+    restart: "no"
+    networks:
+      - taproom
+
+  # Long-running: checks daily whether the certificate is within 30 days
+  # of expiry (lego's own --days threshold) and renews if so — most days
+  # this is a fast no-op. pos-frontend's tls-reload-loop.sh (see
+  # frontend/tls-reload-loop.sh) picks up a renewed cert by watching this
+  # same volume for the cert file's mtime changing; the two containers
+  # never talk to each other directly.
+  cert-renew:
+    image: goacme/lego:v4.33.0
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env.prod
+    volumes:
+      - taproom_certs:/certs
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          /lego --accept-tos --email="${TLS_EMAIL}" --dns "${LEGO_DNS_PROVIDER:-cloudflare}" \
+            --domains="${TLS_DOMAIN}" --path=/certs renew --days 30 || true
+          sleep 86400
+        done
+    restart: always
+    networks:
+      - taproom
+
+  pos-frontend:
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    environment:
+      TLS_DOMAIN: ${TLS_DOMAIN}
+    volumes:
+      - taproom_certs:/certs:ro
+    command: ["/usr/local/bin/tls-reload-loop.sh"]
+    ports:
+      # Overridable (FRONTEND_HTTPS_PORT) for the same reason
+      # docker-compose.prod.yml's FRONTEND_HTTP_PORT is — a host with
+      # something else already bound to :443 can still bring this up. A
+      # real deploy should leave it at the default.
+      - "${FRONTEND_HTTPS_PORT:-443}:443"
+
+volumes:
+  taproom_certs:

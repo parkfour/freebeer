@@ -1,0 +1,99 @@
+# "Origin" variant of nginx.demo.conf.template — for a demo host that
+# sits BEHIND an externally-managed reverse proxy (a different box, or
+# another service on the same box, owning the public IP/ports 80+443 and
+# terminating TLS itself) rather than owning its own public TLS the way
+# docker-compose.tls.yml + nginx.demo.conf.template do. Plain HTTP only,
+# on whatever internal port docker-compose.demo-origin.yml maps — see
+# docs/demo-deployment.md's "Origin behind an external reverse proxy"
+# section for the full setup and the reverse-proxy config to point at
+# this.
+#
+# Not baked into the image (like nginx.demo.conf.template) — bind-mounted
+# by docker-compose.demo-origin.yml over the image's DEFAULT template
+# path, so this renders via the base nginx image's own built-in
+# envsubst-on-templates entrypoint step (no tls-reload-loop.sh, no
+# cert-init/cert-renew — there's no certificate for this container to
+# own at all in this mode).
+#
+# Same "wide open, three hostnames, one app" design as
+# nginx.demo.conf.template — see that file's header comment for why.
+# Each demo-customer visit lands on one of the four demo tables at random
+# (seeded by scripts/demo-floor-plan.sql as <token>-1 .. -4). With a single
+# table, two people trying the demo at once shared one tab, because a table
+# has at most one open tab. Once redirected, the table is in the URL, so a
+# visitor keeps it across reloads.
+split_clients "$request_id" $demo_table_token {
+  25%  ${DEMO_TABLE_QR_TOKEN}-1;
+  25%  ${DEMO_TABLE_QR_TOKEN}-2;
+  25%  ${DEMO_TABLE_QR_TOKEN}-3;
+  *    ${DEMO_TABLE_QR_TOKEN}-4;
+}
+
+map $host $demo_landing {
+  ~*^demo-customer\.  /table/$demo_table_token;
+  ~*^demo-offsite\.   /menu;
+  # Empty, not "/" — demo-internal's landing page already IS "/", so
+  # there's nothing to redirect to. A bare `return 302 /` for every host
+  # (the first version of this file, caught live on lakefour) 302s "/"
+  # to itself, which is an infinite redirect loop in a real browser.
+  default             "";
+}
+
+server {
+  listen 80;
+  server_name demo-internal.${DEMO_DOMAIN_ROOT} demo-customer.${DEMO_DOMAIN_ROOT} demo-offsite.${DEMO_DOMAIN_ROOT};
+
+  # Redirects as bare paths ("Location: /table/..."), not absolute URLs.
+  # This nginx only ever sees plain HTTP behind the TLS-terminating proxy,
+  # so absolute redirects came out as http://, costing visitors an extra
+  # hop (or a mixed-content warning) on the way back to https.
+  absolute_redirect off;
+
+  root /usr/share/nginx/html;
+  index index.html;
+
+  gzip on;
+  gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+  # Trust the reverse proxy's X-Forwarded-* headers (real client IP,
+  # original https scheme) — the reverse proxy is the one hop this
+  # container should ever trust for those; see
+  # docs/demo-deployment.md's reverse-proxy config for the matching
+  # proxy_set_header lines it must send.
+  set_real_ip_from 0.0.0.0/0;
+  real_ip_header X-Forwarded-For;
+
+  # API routing, staff-network gating and security headers live in one
+  # shared file, nginx.api-locations.inc.template (see its header).
+  set $forwarded_proto $http_x_forwarded_proto;
+  include /etc/nginx/conf.d/api-locations.inc;
+
+  location /health {
+    access_log off;
+    return 200 "ok\n";
+    add_header Content-Type text/plain;
+  }
+
+  location ~* \.(?:js|css|woff2?|svg|png|jpg|jpeg|webp|ico)$ {
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "same-origin" always;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, immutable";
+  }
+
+  location = / {
+    # A single `if` guarding a single `return` is the one "if is evil"
+    # exception nginx's own docs carve out as safe — no other directive
+    # inside it, no ambiguity about evaluation order.
+    if ($demo_landing) {
+      return 302 $demo_landing;
+    }
+    try_files $uri /index.html;
+  }
+
+  location / {
+    try_files $uri /index.html;
+  }
+}

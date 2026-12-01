@@ -1,0 +1,90 @@
+# Public demo-deployment overlay — see docs/demo-deployment.md for the
+# full pedantic setup this belongs to. Layer on top of BOTH
+# docker-compose.prod.yml AND docker-compose.tls.yml (this needs real
+# TLS, it doesn't replace it):
+#
+#   docker compose -f docker-compose.prod.yml -f docker-compose.tls.yml \
+#     -f docker-compose.demo.yml --env-file .env.demo up -d --build
+#
+# What this changes versus a real deployment, and why each one is safe
+# ONLY because this is a disposable, nightly-reset public demo:
+#   - cert-init/cert-renew request ONE certificate covering all three
+#     demo-*.${DEMO_DOMAIN_ROOT} hostnames (three --domains flags, one
+#     cert with three SANs) instead of TLS_DOMAIN's single hostname.
+#   - pos-frontend's nginx template is frontend/nginx.demo.conf.template
+#     (bind-mounted over the image's built-in TLS template) instead of
+#     nginx.tls.conf.template — see that file for the "wide open, three
+#     hostnames, one app" reasoning.
+#   - pos-backend's payment providers are force-overridden to MOCK here,
+#     even though .env.demo should already say so — a public box is the
+#     one place a stray real credential in an env file would actually
+#     get charged against by strangers, so this is redundant on purpose.
+name: taproom-demo
+
+services:
+  # freebeer-demo-*: never the same names as a real install or CI on the
+  # same Docker host (see docker-compose.prod.yml's container_name note).
+  postgres:
+    container_name: freebeer-demo-postgres
+
+  mqtt-broker:
+    container_name: freebeer-demo-mqtt
+
+  # cert-init/cert-renew hardcode `env_file: .env.prod` in
+  # docker-compose.tls.yml (a real container-environment source, not the
+  # same thing as `docker compose --env-file`, which only drives ${...}
+  # interpolation *within* these YAML files) — override it here or these
+  # two containers silently read the wrong file regardless of
+  # --env-file .env.demo on the command line.
+  cert-init:
+    env_file: !override
+      - .env.demo
+    command:
+      - |
+        set -e
+        if [ -f "/certs/certificates/${TLS_DOMAIN}.crt" ]; then
+          echo "cert-init: certificate for ${TLS_DOMAIN} already exists, skipping."
+          exit 0
+        fi
+        /lego --accept-tos --email="${TLS_EMAIL}" --dns "${LEGO_DNS_PROVIDER:-cloudflare}" \
+          --domains="${TLS_DOMAIN}" --domains="${DEMO_CUSTOMER_DOMAIN}" --domains="${DEMO_OFFSITE_DOMAIN}" \
+          --path=/certs run
+
+  cert-renew:
+    env_file: !override
+      - .env.demo
+    command:
+      - |
+        while true; do
+          /lego --accept-tos --email="${TLS_EMAIL}" --dns "${LEGO_DNS_PROVIDER:-cloudflare}" \
+            --domains="${TLS_DOMAIN}" --domains="${DEMO_CUSTOMER_DOMAIN}" --domains="${DEMO_OFFSITE_DOMAIN}" \
+            --path=/certs renew --days 30 || true
+          sleep 86400
+        done
+
+  pos-backend:
+    container_name: freebeer-demo-backend
+    environment:
+      # Force-override, not just relying on .env.demo — see this file's
+      # header comment for why a public demo box is the one place this
+      # is worth the redundancy.
+      # Keeps card payments in practice mode and the published owner
+      # login unchangeable even for visitors signed in as the owner
+      # (backend/src/lib/demoMode.ts); saved settings would otherwise
+      # override the PAYMENT_PROVIDER force below.
+      DEMO_MODE: "true"
+      PAYMENT_PROVIDER: MOCK
+      PAYMENT_PROVIDER_CONFIG: ""
+      GUEST_PAYMENT_PROVIDER: ""
+      GUEST_PAYMENT_PROVIDER_CONFIG: ""
+
+  pos-frontend:
+    container_name: freebeer-demo-frontend
+    build:
+      args:
+        VITE_DEMO_MODE: "true"
+    environment:
+      DEMO_DOMAIN_ROOT: ${DEMO_DOMAIN_ROOT}
+      DEMO_TABLE_QR_TOKEN: ${DEMO_TABLE_QR_TOKEN:-demo-table}
+    volumes:
+      - ./frontend/nginx.demo.conf.template:/etc/nginx/tls-templates/default.conf.template:ro

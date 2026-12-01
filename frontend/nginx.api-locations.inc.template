@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: 2026 ParkFour, LLC
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# API routing, edge gating and security headers, shared by every server
+# block that serves the app: nginx.conf.template (LAN), nginx.tls.conf.
+# template, nginx.demo.conf.template and nginx.demo-origin.conf.template.
+# One copy on purpose: four hand-synced copies drifted once already (a
+# staff-API gate landed in only one of them).
+#
+# Included at server level. The including server block must first set
+# $forwarded_proto (normally $scheme; the proxied demo-origin passes the
+# outer proxy's X-Forwarded-Proto through instead).
+#
+# Rendered to /etc/nginx/conf.d/api-locations.inc: by the nginx image's own
+# envsubst-on-templates step (plain HTTP), or by tls-reload-loop.sh (TLS).
+# Not a *.conf, so nginx never loads it at http level on its own.
+
+  # Security headers. A location with its own add_header drops these,
+  # so the static-asset block below repeats them.
+  add_header X-Content-Type-Options "nosniff" always;
+  add_header X-Frame-Options "DENY" always;
+  add_header Referrer-Policy "same-origin" always;
+  # CSP: the app itself is fully same-origin (one external module script,
+  # no inline code, no eval). The Stripe and Link sources are Stripe's own
+  # documented list for Stripe.js + the Payment Element (docs.stripe.com/
+  # security/guide#content-security-policy), used by guest checkout.
+  # style-src allows inline styles: style injection is far lower risk than
+  # script injection, and Stripe.js/React set some styles inline.
+  add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://js.stripe.com https://*.js.stripe.com; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.stripe.com https://*.link.com; font-src 'self'; connect-src 'self' https://api.stripe.com https://link.com https://*.link.com; frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com https://link.com https://*.link.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+
+  # Staff-only admin API (Manager Settings, database backup/restore, ...)
+  # — refused here, at the network edge, before nginx even proxies to the
+  # backend. A guest phone (or anything else outside STAFF_VLAN_CIDR)
+  # gets a plain 403, never a response from pos-backend at all.
+  #
+  # STAFF_VLAN_CIDR is substituted from the environment at container
+  # start (docker-entrypoint.d's built-in envsubst-on-templates step —
+  # see frontend/Dockerfile) and MUST be set to your actual Staff VLAN's
+  # subnet in .env.prod. The built-in default (192.168.1.0/24) is only a
+  # placeholder: if your Guest VLAN also happens to use a private
+  # 192.168.x.x/10.x.x.x/172.16-31.x.x range (as most consumer routers
+  # default to), a broad "is this a private IP" check does NOT separate
+  # Staff from Guest — only the *specific* subnet your router actually
+  # assigns to the Staff VLAN does. This is the primary control; the
+  # backend's own ADMIN_ALLOWED_CIDRS check (staffNetworkOnly.ts) is
+  # deliberately kept as a second, independent layer in case this one is
+  # ever bypassed or misconfigured — the two should be set to the same
+  # value.
+  location /api/admin/ {
+    allow ${STAFF_VLAN_CIDR};
+    deny all;
+
+    proxy_pass http://pos-backend:4000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $forwarded_proto;
+  }
+
+  # The two /api/admin reads every device needs (theme; at-table ordering
+  # flag), guest phones included. Writes stay staff-network only.
+  location ~ ^/api/admin/(settings|feature-flags)$ {
+    limit_except GET {
+      allow ${STAFF_VLAN_CIDR};
+      deny all;
+    }
+
+    proxy_pass http://pos-backend:4000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $forwarded_proto;
+  }
+
+  # Routine staff APIs (no login; the network is the gate), same edge
+  # rule as /api/admin/ above. Guests only ever use /api/guest/*. Keep in
+  # sync with the staffNetworkOnly mounts in backend/src/app.ts.
+  location ~ ^/api/(tabs|taps|items|order-requests|tables|seats|kitchen|cash-drawer|menu)(/|$) {
+    allow ${STAFF_VLAN_CIDR};
+    deny all;
+
+    proxy_pass http://pos-backend:4000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $forwarded_proto;
+  }
+
+  # REST API -> pos-backend
+  location /api/ {
+    proxy_pass http://pos-backend:4000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $forwarded_proto;
+  }
+
+  # Socket.io (bartender rail <-> guest phones real-time sync) -> pos-backend
+  location /socket.io/ {
+    proxy_pass http://pos-backend:4000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_read_timeout 3600s;
+  }
